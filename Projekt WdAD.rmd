@@ -1,0 +1,651 @@
+---
+title: "Projekt WdAD Klasyfikacja toksyczności grzybów"
+author: "Swietłana Dąbrowska, Szymon Cichy, Paweł Osikowicz"
+date: "2026-01-07"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Biblioteki:
+```{r}
+library(readxl)
+library(tm)
+library(e1071)
+library(class)
+library(C50)
+library(gmodels)
+```
+
+
+
+# Przygotowanie danych ---------------------------------------------------------------
+```{r}
+grzyby = read.csv('mushrooms.csv', stringsAsFactors = TRUE) 
+
+
+if (sum(is.na(grzyby)) ==0){print("Brak wartości NA w zbiorze danych")}
+
+
+n_levels = sapply(grzyby, function(col) length(levels(col)))
+single_level_cols = names(n_levels[n_levels < 2])
+print(paste('Kolumny o tylko jednej wartości to:',single_level_cols))
+
+grzyby = grzyby[, -17] # Usunięcie kolumny veil.type 
+
+
+
+
+
+rozmiar = dim(grzyby)[1]
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Naiwny klasyfikator Bayesowski ---------------------------------------------------------------
+```{r}
+grzyby_typ = grzyby$class # Wartość do predykcji
+n = round(0.7 * rozmiar)
+
+
+train_index = sample(rozmiar,n)
+
+grzyby_train = grzyby[train_index, -1]
+grzyby_train_labels = grzyby[train_index, ]$class
+
+
+grzyby_test = grzyby[-train_index, -1]
+grzyby_test_labels = grzyby[-train_index, ]$class
+
+
+
+nb_model = naiveBayes(grzyby_train, grzyby_train_labels)
+
+pred = predict(nb_model, grzyby_test)
+ 
+t = CrossTable(pred, grzyby_test_labels,
+           prop.chisq = FALSE, prop.c = FALSE, prop.r = FALSE, dnn = c('predicted','actual'))
+
+
+round(100* (t$t[3] / (t$t[4] + t$t[3] )) ,2)-> prop_1 # Procent błędu przy klasyfikacji trujących, potem potrzebne
+fnr = t$t[3] / (t$t[4] + t$t[3])
+print(paste("FNR początkowego modelu (proporcja false negative do każdegeo positive):",round(fnr,3)))
+```
+
+
+Model nie sprawdza się zbyt dobrze. Spróbujemy go ulepszyć
+Sprawdzimy, jak model zachowywać się będzie przy różnych podziałach danych:
+
+
+
+```{r}
+iter = 15
+
+row_0 = numeric(iter)
+row_0_1 = numeric(iter)
+row_1 = numeric(iter)
+row_2 = numeric(iter)
+row_3 = numeric(iter)
+
+
+for (i in 1:iter){
+  # rozmiar danych treningowych od 62% do 90% całkowitego zbioru danych, losowo wybierany
+  train_index = sample(rozmiar, round(  rozmiar * (0.60 + 0.02*i)))
+
+  grzyby_train = grzyby[train_index, -1]
+  grzyby_train_labels = grzyby[train_index, ]$class
+
+  grzyby_test = grzyby[-train_index, -1]
+  grzyby_test_labels = grzyby[-train_index, ]$class
+  
+  
+  nb_model = naiveBayes(grzyby_train, grzyby_train_labels)
+
+  pred = predict(nb_model, grzyby_test)
+ 
+  
+  macierz <- table(pred, grzyby_test_labels)  # Zamiast cross table aby dało się pobrać wyniki
+  
+  
+
+  row_0[i] = (0.60 + 0.02*i)*100
+  row_0_1[i] = rozmiar - round(  (0.60 + 0.02*i)*rozmiar )
+  row_1[i] = macierz[2] # False Positive z tabeli crosstable 
+  row_2[i] = macierz[3] # False Negative z tabeli crosstable 
+  row_3[i] = round(macierz[3] /(macierz[4]+ macierz[3]),3)  # False negative rate
+    
+  
+  macierz = cbind('Rozmiar zbioru uczącego w % //'=row_0,'Rozmiar zb testowego //' = row_0_1       ,'False Positive //' =  row_1,'False Negative //' = row_2,'False Negative rate //' =row_3,   'Suma błędów' = row_1 + row_2)
+
+ 
+ 
+}
+
+macierz
+```
+Wybierając rozmiar zbioru uczącego musimy uważać na przetrenowanie.
+Najbardziej zależy nam na obniżeniu błędu False Negative - grzyb trujący gdy model stwierdza że jest jadalny.
+
+
+
+Przy sprawdzaniu jako dobry jest model będziemy patrzeć na tak zwany FNR  - False negative rate.
+Jest to proporcja mówiąca, jak często model źle klasyfikuje grzyby trujące - im mniejszy FNR tym lepiej.
+FNR wylicza się jako FN / (TP + FN) gdzie FN to błąd false negative a TP to True positive, czyli gdy model dobrze zaklasyfikował grzyb trujący
+TP + FN określa wszystkie grzyby trujące w zbiorze testowym
+
+
+
+Widzimy, że sama ilość błędów maleje - może to być mylące jeżeli nie weźmiemy pod uwagę rozmiaru zbioru testowego. To oczywiste, że przy
+mnejszym zbiorze testowym możliwa ilość błędów zmaleje. Dlatego powinniśmy patrzeć na FNR, który w tym przypadku maleje nieznacznie lub wcale.
+
+Dla ustalenia uwagi ustalmy rozmiar zbioru testowego na 80% oraz sprawdźmy, czy wygładzanie Laplace'a ulepszy model.
+
+
+
+
+
+```{r}
+
+iter = 10
+
+row_0_0 = numeric(iter)
+row_0 = numeric(iter)
+row_1 = numeric(iter)
+row_2 = numeric(iter)
+row_3 = numeric(iter)
+row_4 = numeric(iter)
+row_5 = numeric(iter)
+
+
+
+
+for (i in 1:iter){
+  train_index = sample(rozmiar, round(  rozmiar * 0.8) )
+  
+  
+  grzyby_train = grzyby[train_index, -1]
+  grzyby_train_labels = grzyby[train_index, ]$class
+
+  grzyby_test = grzyby[-train_index, -1]
+  grzyby_test_labels = grzyby[-train_index, ]$class
+  
+  
+    
+  nb_model = naiveBayes(grzyby_train, grzyby_train_labels)
+  nb_model_lap = naiveBayes(grzyby_train, grzyby_train_labels,laplace = 1)
+
+  pred = predict(nb_model, grzyby_test)
+  pred_lap = predict(nb_model_lap, grzyby_test)
+ 
+  
+  macierz <- table(pred, grzyby_test_labels)  
+  macierz_lap <- table(pred_lap, grzyby_test_labels)
+  
+
+  row_0_0[i] = i
+  row_0[i] = rozmiar - round(rozmiar *0.8) 
+  
+  row_2[i] = macierz[3]  
+  row_3[i] = round(macierz[3] /(macierz[4]+ macierz[3]),3)  # Propocja False Negative rate
+  
+  row_4[i] = macierz_lap[3] # False Negative z wygładzaniem Laplace'a
+  row_5[i] = round(macierz_lap[3] /(macierz_lap[4]+ macierz_lap[3]),3) # Proporcja z wygładzaniem Laplace'a
+  
+}
+
+macierz = cbind('Iteracja //' = row_0_0,'Rozmiar zbioru testowego //'=row_0,'FN //' = row_2,'Proporcja FNR //' =row_3 , 'FN + Laplace //' = row_4, 'FNR + Laplace' = row_5)
+
+macierz
+
+
+```
+Wygładzanie Laplace'a nieznacznie pomogło w dopracowaniu modelu.
+Sprawdzimy teraz dokładnie model Bayesowski z wygładzaniem. 
+Zrobimy to wybierając wielokrotnie zbiory testowe i uczące i sprawdzająć średni FNR modelu.
+
+```{r}
+
+#iter = 100 #do dokładniejszego sprawdzenia
+iter = 15
+
+row_0 = numeric(iter)
+row_1 = numeric(iter)
+row_2 = numeric(iter)
+row_3 = numeric(iter)
+row_4 = numeric(iter)
+
+for (i in 1:iter){
+  
+  train_index = sample(rozmiar, round ( rozmiar * 0.8) )
+
+  grzyby_train = grzyby[train_index, -1]
+  grzyby_train_labels = grzyby[train_index, ]$class
+
+  grzyby_test = grzyby[-train_index, -1]
+  grzyby_test_labels = grzyby[-train_index, ]$class
+  
+  
+  nb_model_lap = naiveBayes(grzyby_train, grzyby_train_labels,laplace = 1)
+
+  pred_lap = predict(nb_model_lap, grzyby_test)
+ 
+  
+  macierz_lap <- table(pred_lap, grzyby_test_labels)  
+  
+  
+
+  row_0[i] = macierz_lap[1] 
+  row_1[i] = macierz_lap[2] 
+  row_2[i] = macierz_lap[4] 
+  row_3[i] = macierz_lap[3]
+  row_4[i] = round(macierz_lap[3] /(macierz_lap[4]+ macierz_lap[3]),3)
+    
+  
+  macierz = cbind('True Positive //'=row_0,'False Positive //' =  row_1,'True Negative //' = row_2,' False Negative//' =row_3,   'FNR' = row_4)
+
+ 
+ 
+}
+macierz[1:10,]
+
+print(paste('Model z wygładzaniem grzyby trujące dobrze klasyfikuje średnio w ', 100 - round(mean(macierz[,5])*100, 2)  ,'% przypadków, a początkowy model w ', 100 - prop_1,'%' ))
+```
+Model nieznacznie polepszył się jeśli chodzi o klasyfikację grzybów trujących, jednak nadal pozostaje około 10% szans na błędne sklasyfikowanie, co może
+mieć opłakane konsekwencje.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# KNN ----------------------------------------------------------------------------
+
+KNN wykorzystuje metryki do liczenia odległości między obserwacjami. U nas obserwacje są jakościowe, więc wykorzystujemy dummy coding
+
+
+```{r}
+
+y = grzyby$class #klasa do przewidywania
+X = grzyby[, -1] #parametry grzybów bez klas
+
+
+
+grzyby_encoded = model.matrix(~ . - 1, data = X) #Funkcja do dummy enkodowania danych jakościowych przewidujących
+
+
+grzyby_encoded_norm = scale(grzyby_encoded) # z - score standaryzacja
+train_index = sample(rozmiar, size = 0.75 * rozmiar) #Losowy wybór 75% zdummy enkodowanych wierszy na zbiór treningowy. 
+
+
+X_train = grzyby_encoded_norm[train_index, ]
+X_test  = grzyby_encoded_norm[-train_index, ]
+
+
+y_train = y[train_index]
+y_test  = y[-train_index]
+
+
+
+
+k = round(sqrt(rozmiar))  #początkowe k jako pierwiastek z liczby obserwacji
+y_pred = knn(
+  train = X_train,
+  test  = X_test,
+  cl    = y_train,
+  k     = k
+)
+
+CrossTable(y_pred, y_test,
+           prop.chisq = FALSE, prop.c = FALSE, prop.r = FALSE, dnn = c('predicted','actual'))
+
+macierz_lap <- table(y_pred, y_test)
+
+
+
+fnr = round(macierz_lap[3] / (macierz_lap[3] + macierz_lap[4]) ,4)#FNR
+
+print(paste('Model KNN już na początku ma lepsze wyniki niż Naiwny estymator bayesowski, z FNR na poziomie',fnr  )  )
+print(paste('Daje to poprawność klasyfikacji grzybów trujących na poziomie',  (1-fnr)*100,'%'  )  )
+```
+Sprawdzenie wyboru parametru k:
+Początkowo założyliśmy k równe 90 jako pierwiastek z liczby obserwacji.
+Sprawdźmy, które z k z przedzialu 60 - 130 będzie lepsze dla modelu.
+
+```{r}
+
+
+
+
+iter = 15
+row_0 = numeric(iter)
+row_1 = numeric(iter)
+row_2 = numeric(iter)
+row_3 = numeric(iter)
+row_4 = numeric(iter)
+
+for (i in 1:iter) {
+  train_index = sample(rozmiar, size = 0.75 * rozmiar) 
+
+  X_train = grzyby_encoded_norm[train_index, ]
+  X_test  = grzyby_encoded_norm[-train_index, ]
+
+  y_train = y[train_index]
+  y_test  = y[-train_index]
+  
+  
+  k = 55 + 5*i
+    y_pred = knn(
+    train = X_train,
+    test  = X_test,
+    cl    = y_train,
+    k     = k
+    )
+    
+  matrix  = table(y_pred, y_test)
+  row_0[i] = k  
+  row_1[i] = matrix[2] #false positive
+  row_2[i] = matrix[3] #false negative
+  row_3[i] = matrix[2] + matrix[3] #suma błędów
+  row_4[i] = round (matrix[3] / (matrix[3] + matrix[4]),3 ) #FNR
+  
+}
+
+macierz = cbind('Parametr k //'=row_0,'False Positive //' =  row_1,'False Negative //' = row_2,    'FNR //' = row_4 , 'Suma błędów //' =row_3)
+macierz
+```
+Aby zachować balans i nie wpaść w przetrenowanie modelu (zbyt małe k), ani w niedotrenowanie (zbyt duże) musimy zachować równowagę.
+Delikatne zmniejszanie k z poziomu 90 nie powoduje znacznej poprawy, a zwiększenie zazwyczaj pogarsza wynik. 
+Z tego powodu zostawimy ten parametr na poziomie 90 i dokonamy dokładnego sprawdzenia FNR ponownie jak przy bayesowskim modelu.
+
+```{r}
+iter = 15
+#iter = 100 #do dokładniejszego sprawdzenia
+row_0 = numeric(iter)
+row_1 = numeric(iter)
+row_2 = numeric(iter)
+row_3 = numeric(iter)
+row_4 = numeric(iter)
+
+for (i in 1:iter) {
+  train_index = sample(rozmiar, size = 0.75 * rozmiar) 
+
+  X_train = grzyby_encoded_norm[train_index, ]
+  X_test  = grzyby_encoded_norm[-train_index, ]
+
+  y_train = y[train_index]
+  y_test  = y[-train_index]
+  
+  
+  k = 90
+    y_pred = knn(
+    train = X_train,
+    test  = X_test,
+    cl    = y_train,
+    k     = k
+    )
+    
+  matrix  = table(y_pred, y_test)
+  row_0[i] = i  
+  row_1[i] = matrix[2] #false positive
+  row_2[i] = matrix[3] #false negative
+  row_3[i] = matrix[2] + matrix[3] #suma błędów
+  row_4[i] = round (matrix[3] / (matrix[3] + matrix[4]),3 ) #FNR
+  
+}
+
+macierz = cbind('Iteracja //'=row_0,'False Positive //' =  row_1,'False Negative //' = row_2,    'FNR //' = row_4 , 'Suma błędów //' =row_3)
+macierz[1:10,]
+
+celność = (1 - round ( mean(macierz[,4]),4 )) * 100
+
+print(paste('KNN z parametrem k = 90 grzyby trujące klasyfikuje w',celność,'% przypadków poprawnie' )  )
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Drzewo decyzyjne -----------------------------------------------------------------------------------------------
+```{r}
+
+train_sample = sample(rozmiar, rozmiar * 0.75) #Wybór zbioru uczącego na 75% 
+gziby_new = grzyby
+gziby_train = gziby_new[train_sample,]
+gziby_test = gziby_new[-train_sample,]
+
+
+
+gziby_model = C5.0(gziby_train[-1], gziby_train$class)
+
+summary(gziby_model)
+```
+
+```{r}
+
+gziby_pred = predict(gziby_model, gziby_test)
+
+CrossTable(gziby_test$class, gziby_pred, prop.chisq = FALSE, prop.c = FALSE, prop.r = FALSE, dnn = c('actual class', 'predicted class'))
+
+```
+Bardzo dobry wynik modelu, sprawdzamy czy nie jest przeuczony (raczej nie, bo C5.0 pilnuje aby się to nie stało)
+
+Przetestujmy, czy zmiana podziału danych zmieni precyzję modelu.
+
+```{r}
+iter = 13
+row_0 = numeric(iter)
+row_1 = numeric(iter)
+row_2 = numeric(iter)
+row_3 = numeric(iter)
+row_4 = numeric(iter)
+
+
+for (i in 1:iter){
+  s =  0.3+ i *0.05
+  train_sample = sample(rozmiar, rozmiar * s) 
+
+  gziby_train = gziby_new[train_sample,]
+  gziby_test = gziby_new[-train_sample,]
+  
+  gziby_model = C5.0(gziby_train[-1], gziby_train$class)
+  
+  gziby_pred = predict(gziby_model, gziby_test)
+  matrix  = table(gziby_test$class, gziby_pred)
+  
+  row_0[i] = s * 100
+  row_1[i] = matrix[2]
+  row_2[i] = matrix[3]
+  row_3[i] = matrix[3] / (matrix[3] + matrix[4])
+  row_4[i] = matrix[2] + matrix[3]
+  
+}
+macierz = cbind('rozmiar zb. uczącego w % //'=row_0,'False Positive //' =  row_1,'False Negative //' = row_2,    'FNR //' = row_3 , 'Suma błędów //' =row_4)
+macierz
+
+```
+
+Model zachowuje bardzo dobrą precyzję nawet przy bardzo małych zbiorach uczących - to świadczy o tym, że dane są dobre oraz model jest dobrze dopasowany.
+
+
+
+
+Sprawdźmy czy sytuacja zmieni się z AdaBoost = 10 (przy zbiorze uczącym = 75%)
+
+```{r}
+
+train_sample = sample(rozmiar, rozmiar * 0.75)
+gziby_train = gziby_new[train_sample,]
+gziby_test = gziby_new[-train_sample,]
+
+gziby_model_10 = C5.0(gziby_train[-1], gziby_train$class, trials = 10)
+summary(gziby_model_10)
+```
+
+```{r}
+
+gziby_pred10 = predict(gziby_model_10, gziby_test)
+
+CrossTable(gziby_test$class, gziby_pred10, prop.chisq = FALSE, prop.c = FALSE, prop.r = FALSE, dnn = c('actual class', 'predicted class'))
+```
+
+Sytuacja nie zmienia się diametralnie, gdyż początkowy model już był bardzo dobry.
+Możemy dokładniej zbadać jakoś modelu użytego na samym początku, aby upewnić się co do jego jakości
+
+
+
+```{r}
+iter = 15
+#iter = 100 do dokładniejszego sprawdzenia
+row_0 = numeric(iter)
+row_1 = numeric(iter)
+row_2 = numeric(iter)
+row_3 = numeric(iter)
+row_4 = numeric(iter)
+
+
+for (i in 1:iter){
+  
+  train_sample = sample(rozmiar, rozmiar * 0.75) 
+
+  gziby_train = gziby_new[train_sample,]
+  gziby_test = gziby_new[-train_sample,]
+  
+  gziby_model = C5.0(gziby_train[-1], gziby_train$class)
+  
+  gziby_pred = predict(gziby_model, gziby_test)
+  matrix  = table(gziby_test$class, gziby_pred)
+  
+  row_0[i] = i
+  row_1[i] = matrix[2]
+  row_2[i] = matrix[3]
+  row_3[i] = matrix[3] / (matrix[3] + matrix[4])
+  row_4[i] = matrix[2] + matrix[3]
+  
+}
+macierz = cbind('Iteracja //'=row_0,'False Positive //' =  row_1,'False Negative //' = row_2,    'FNR //' = row_3 , 'Suma błędów //' =row_4)
+macierz[1:10,]
+
+precyzja = round(100 * (1 - mean(macierz[,4])    ),3)
+
+
+
+print(paste("Drzewo decyzyjne bez boostingu dobrze klasyfikuje grzyby trujące w " ,precyzja,'% przypadków'         ))
+```
+
+
+
+
+
+
+
